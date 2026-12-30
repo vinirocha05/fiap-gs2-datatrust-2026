@@ -47,7 +47,8 @@ class Previsao:
     descartados: pd.Series        # meses finais ignorados por parecerem incompletos
     previsao: pd.DataFrame        # colunas: previsto, minimo, maximo (com clima se disponível)
     erro_tipico: float            # erro relativo típico de um passo (backtest)
-    previsao_base: pd.DataFrame = None  # colunas: previsto (baseline inercial sem clima)
+    previsao_base: pd.DataFrame = None     # colunas: previsto (baseline inercial sem clima)
+    previsao_sazonal: pd.DataFrame = None  # colunas: previsto (referência sazonal explícita)
     tem_clima: bool = False       # indica se o modelo usou dados climáticos
     mae_clima: float = None       # MAE no holdout com clima
     mae_base: float = None        # MAE no holdout sem clima
@@ -101,11 +102,12 @@ def descartados_da_uf(codigo_uf):
     return _aparar_final(serie)[1]
 
 
-def obter_normais_climaticas(df):
-    """Calcula normais mensais por UF e médias anuais de referência da UF."""
-    if "temp_min_media" not in df.columns:
+def obter_normais_climaticas(df, df_ref=None):
+    """Calcula normais mensais por UF e médias anuais de referência da UF (sem vazamento se df_ref for informado)."""
+    base = df_ref if df_ref is not None else df
+    if "temp_min_media" not in base.columns:
         return None, None
-    df_c = df.copy()
+    df_c = base.copy()
     df_c["mes"] = df_c["data"].dt.month
     normais_mes = df_c.groupby(["codigo_uf", "mes"]).agg(
         temp_min_norm=("temp_min_media", "mean"),
@@ -121,7 +123,22 @@ def obter_normais_climaticas(df):
     return normais_mes, medias_uf
 
 
-def calcular_variaveis(df, com_clima=False):
+def calcular_fatores_sazonais(df_ref):
+    """Calcula fatores sazonais mensais por UF e nacional apenas em anos fechados fora de 2020-2021."""
+    sub = df_ref.dropna(subset=["valor"]).copy()
+    sub = sub[~sub["data"].dt.year.isin((2020, 2021))].copy()
+    sub["ano"] = sub["data"].dt.year
+    sub["mes"] = sub["data"].dt.month
+    contagem = sub.groupby(["codigo_uf", "ano"])["valor"].transform("count")
+    sub = sub[contagem == 12].copy()
+    media_ano = sub.groupby(["codigo_uf", "ano"])["valor"].transform("mean")
+    sub["rel"] = sub["valor"] / media_ano
+    fatores_uf = sub.groupby(["codigo_uf", "mes"])["rel"].mean()
+    fatores_br = sub.groupby("mes")["rel"].mean()
+    return fatores_uf, fatores_br
+
+
+def calcular_variaveis(df, com_clima=False, df_ref=None):
     """Cria preditoras autorregressivas e, quando `com_clima=True`, interações termo-hídricas escaladas."""
     df = df.sort_values(["codigo_uf", "data"]).copy()
     por_uf = df.groupby("codigo_uf")
@@ -133,7 +150,7 @@ def calcular_variaveis(df, com_clima=False):
     df["mes"] = df["data"].dt.month
 
     if com_clima and "temp_min_media" in df.columns:
-        normais_mes, medias_uf = obter_normais_climaticas(df)
+        normais_mes, medias_uf = obter_normais_climaticas(df, df_ref=df_ref)
         df = df.merge(normais_mes, on=["codigo_uf", "mes"], how="left").merge(medias_uf, on="codigo_uf", how="left")
         df = df.sort_values(["codigo_uf", "data"]).reset_index(drop=True)
 
@@ -168,7 +185,8 @@ def montar_pipeline(com_clima=False):
 
 def treinar(df, ate=None, com_clima=False):
     """Ajusta o modelo com os dados anteriores a `ate` (ou todos, se None)."""
-    dados = calcular_variaveis(df, com_clima=com_clima)
+    df_ref = df[df["data"] < ate] if ate is not None else df
+    dados = calcular_variaveis(df, com_clima=com_clima, df_ref=df_ref)
     if ate is not None:
         dados = dados[dados["data"] < ate]
 
@@ -181,8 +199,9 @@ def treinar(df, ate=None, com_clima=False):
 
 def erro_tipico_por_uf(df, com_clima=False):
     """Erro relativo típico (MAD robusto) de um passo no holdout (2024 em diante), por UF."""
+    df_ref = df[df["data"] < CORTE_BACKTEST]
     modelo = treinar(df, ate=CORTE_BACKTEST, com_clima=com_clima)
-    teste = calcular_variaveis(df, com_clima=com_clima)
+    teste = calcular_variaveis(df, com_clima=com_clima, df_ref=df_ref)
     teste = teste[teste["data"] >= CORTE_BACKTEST]
 
     cols_num = COL_NUM_CLIMA if com_clima else COL_NUM_BASE
@@ -195,8 +214,9 @@ def erro_tipico_por_uf(df, com_clima=False):
 
 def mae_holdout_por_uf(df, com_clima=False):
     """Retorna o MAE absoluto no período de holdout (2024+) por UF."""
+    df_ref = df[df["data"] < CORTE_BACKTEST]
     modelo = treinar(df, ate=CORTE_BACKTEST, com_clima=com_clima)
-    teste = calcular_variaveis(df, com_clima=com_clima)
+    teste = calcular_variaveis(df, com_clima=com_clima, df_ref=df_ref)
     teste = teste[teste["data"] >= CORTE_BACKTEST]
 
     cols_num = COL_NUM_CLIMA if com_clima else COL_NUM_BASE
@@ -241,6 +261,19 @@ def prever_uf(df, modelo_clima, erros_clima, codigo_uf, meses, modelo_base=None,
         valores_base.append(p_b)
 
     tabela_base = pd.DataFrame({"previsto": np.array(valores_base)}, index=pd.DatetimeIndex(datas, name="data"))
+
+    # 1b. Referência Sazonal Explícita (média móvel de 12 meses x fator sazonal da UF)
+    fatores_uf, fatores_br = calcular_fatores_sazonais(df)
+    base_saz = serie[serie.index <= ultimo_mes].ffill()
+    valores_saz = []
+    for passo in range(1, meses + 1):
+        data = ultimo_mes + pd.DateOffset(months=passo)
+        m = data.month
+        f_saz = float(fatores_uf.get((codigo_uf, m), fatores_br.get(m, 1.0)))
+        p_saz = float(base_saz.iloc[-12:].mean()) * f_saz
+        base_saz.loc[data] = p_saz
+        valores_saz.append(p_saz)
+    tabela_sazonal = pd.DataFrame({"previsto": np.array(valores_saz)}, index=pd.DatetimeIndex(datas, name="data"))
 
     # 2. Projeção Refinada com Clima (INMET)
     if tem_clima and normais_mes is not None and medias_uf is not None:
@@ -305,6 +338,7 @@ def prever_uf(df, modelo_clima, erros_clima, codigo_uf, meses, modelo_base=None,
             previsao=tabela_clima,
             erro_tipico=erro,
             previsao_base=tabela_base,
+            previsao_sazonal=tabela_sazonal,
             tem_clima=True
         )
 
@@ -322,6 +356,7 @@ def prever_uf(df, modelo_clima, erros_clima, codigo_uf, meses, modelo_base=None,
         previsao=tabela_base,
         erro_tipico=erro,
         previsao_base=None,
+        previsao_sazonal=tabela_sazonal,
         tem_clima=False
     )
 
@@ -356,6 +391,7 @@ def prever_brasil(df, modelo_clima, erros_clima, meses, modelo_base=None, erros_
     ufs_codigos = sorted(df["codigo_uf"].unique())
     previsoes_c = []
     previsoes_b = []
+    previsoes_s = []
 
     for cod in ufs_codigos:
         serie = df.query("codigo_uf == @cod").set_index("data")["valor"].dropna()
@@ -368,9 +404,13 @@ def prever_brasil(df, modelo_clima, erros_clima, meses, modelo_base=None, erros_
             if res.previsao_base is not None:
                 p_b = res.previsao_base.reindex(datas_nacionais)
                 previsoes_b.append(p_b)
+            if res.previsao_sazonal is not None:
+                p_s = res.previsao_sazonal.reindex(datas_nacionais)
+                previsoes_s.append(p_s)
 
     tot_c = pd.concat(previsoes_c).groupby("data").sum()
     tot_b = pd.concat(previsoes_b).groupby("data").sum() if previsoes_b else None
+    tot_s = pd.concat(previsoes_s).groupby("data").sum() if previsoes_s else None
 
     erro_nacional = float(np.median([erros_clima.get(c, 0.05) for c in ufs_codigos]))
     horizonte = np.arange(1, meses + 1)
@@ -384,6 +424,7 @@ def prever_brasil(df, modelo_clima, erros_clima, meses, modelo_base=None, erros_
         previsao=tot_c,
         erro_tipico=erro_nacional,
         previsao_base=tot_b,
+        previsao_sazonal=tot_s,
         tem_clima=True
     )
 
@@ -405,4 +446,142 @@ def indicadores_brasil(df):
         "pico_valor": serie.max(),
         "pico_data": serie.idxmax(),
         "participacao": 1.0,
+    }
+
+
+def _preparar_holdout_comparativo(df):
+    """Prepara previsões no holdout (2024+) usando somente treino anterior a 2024-01-01."""
+    df_ref = df[df["data"] < CORTE_BACKTEST].copy()
+    tem_clima = "temp_min_media" in df.columns
+
+    mod_clima = treinar(df, ate=CORTE_BACKTEST, com_clima=tem_clima)
+    mod_base = treinar(df, ate=CORTE_BACKTEST, com_clima=False)
+
+    teste_c = calcular_variaveis(df, com_clima=tem_clima, df_ref=df_ref)
+    teste_c = teste_c[teste_c["data"] >= CORTE_BACKTEST].copy()
+
+    teste_b = calcular_variaveis(df, com_clima=False, df_ref=df_ref)
+    teste_b = teste_b[teste_b["data"] >= CORTE_BACKTEST].copy()
+
+    cols_c = (COL_NUM_CLIMA + COL_CAT_CLIMA) if tem_clima else (COL_NUM_BASE + COL_CAT_BASE)
+    teste_c["pred_clima"] = mod_clima.predict(teste_c[cols_c])
+    teste_b["pred_base"] = mod_base.predict(teste_b[COL_NUM_BASE + COL_CAT_BASE])
+
+    comb = teste_c.merge(
+        teste_b[["codigo_uf", "data", "pred_base"]],
+        on=["codigo_uf", "data"],
+        how="inner",
+    )
+
+    fatores_uf, fatores_br = calcular_fatores_sazonais(df_ref)
+    idx = pd.MultiIndex.from_frame(comb[["codigo_uf", "mes"]])
+    f = idx.map(fatores_uf).to_numpy(dtype=float)
+    mask = np.isnan(f)
+    if mask.any():
+        f[mask] = comb.loc[mask, "mes"].map(fatores_br).to_numpy(dtype=float)
+    comb["fator_sazonal"] = f
+    comb["pred_ref_sazonal"] = comb["media_12m"] * comb["fator_sazonal"]
+    return comb, df_ref, fatores_uf, fatores_br
+
+
+def avaliacao_holdout_por_uf(df):
+    """Retorna métricas completas por UF no holdout (2024+) sem vazamento."""
+    comb, df_ref, fatores_uf, _ = _preparar_holdout_comparativo(df)
+
+    tr_nop = df_ref[~df_ref["data"].dt.year.isin((2020, 2021))].sort_values(["codigo_uf", "data"])
+    vol_uf = tr_nop.groupby("codigo_uf")["valor"].apply(lambda s: s.dropna().pct_change().std() * 100)
+    matriz_f = fatores_uf.unstack()
+    amp_uf = (matriz_f.max(axis=1) - matriz_f.min(axis=1)) * 100
+    pico_uf = matriz_f.idxmax(axis=1)
+
+    linhas = []
+    for (cod, nome), g in comb.groupby(["codigo_uf", "estado"]):
+        real = g["valor"].to_numpy()
+        p_cli = g["pred_clima"].to_numpy()
+        p_bas = g["pred_base"].to_numpy()
+        p_saz = g["pred_ref_sazonal"].to_numpy()
+        p_l12 = g["lag_12"].to_numpy()
+
+        mae_c = float(np.mean(np.abs(real - p_cli)))
+        rmse_c = float(np.sqrt(np.mean((real - p_cli) ** 2)))
+        mape_c = float(np.mean(np.abs(real - p_cli) / real) * 100)
+        wape_c = float(np.sum(np.abs(real - p_cli)) / np.sum(real) * 100)
+        mae_b = float(np.mean(np.abs(real - p_bas)))
+        mae_s = float(np.mean(np.abs(real - p_saz)))
+        mae_12 = float(np.mean(np.abs(real - p_l12)))
+
+        linhas.append({
+            "codigo_uf": int(cod),
+            "estado": nome,
+            "media_mensal": float(np.mean(real)),
+            "volatilidade_pct": float(vol_uf.get(cod, np.nan)),
+            "amplitude_sazonal_pp": float(amp_uf.get(cod, np.nan)),
+            "mes_pico": int(pico_uf.get(cod, 0)),
+            "mae_clima": mae_c,
+            "rmse_clima": rmse_c,
+            "mape_clima": mape_c,
+            "wape_clima": wape_c,
+            "mae_base": mae_b,
+            "mae_ref_sazonal": mae_s,
+            "mae_lag12": mae_12,
+            "ganho_vs_sazonal_pct": float((1.0 - mae_c / mae_s) * 100) if mae_s else 0.0,
+            "subestimou_pct": float(np.mean(p_cli < real) * 100),
+        })
+
+    return pd.DataFrame(linhas).sort_values("mape_clima", ascending=False).reset_index(drop=True)
+
+
+def avaliacao_calendario_mensal(df, codigo_uf=None):
+    """Retorna métricas mensais (1..12) cruzadas com o índice sazonal no holdout."""
+    comb, _, fatores_uf, fatores_br = _preparar_holdout_comparativo(df)
+    if codigo_uf is not None:
+        comb = comb[comb["codigo_uf"] == codigo_uf].copy()
+
+    linhas = []
+    for mes, g in comb.groupby("mes"):
+        real = g["valor"].to_numpy()
+        p_cli = g["pred_clima"].to_numpy()
+        p_saz = g["pred_ref_sazonal"].to_numpy()
+        p_l12 = g["lag_12"].to_numpy()
+        if codigo_uf is not None:
+            fator = float(fatores_uf.get((codigo_uf, mes), fatores_br.get(mes, 1.0)))
+        else:
+            fator = float(fatores_br.get(mes, 1.0))
+
+        mae_c = float(np.mean(np.abs(real - p_cli)))
+        mape_c = float(np.mean(np.abs(real - p_cli) / real) * 100)
+        mae_s = float(np.mean(np.abs(real - p_saz)))
+        mae_12 = float(np.mean(np.abs(real - p_l12)))
+
+        linhas.append({
+            "mes": int(mes),
+            "indice_sazonal_pct": float((fator - 1.0) * 100),
+            "mae_clima": mae_c,
+            "mape_clima": mape_c,
+            "mae_ref_sazonal": mae_s,
+            "mae_lag12": mae_12,
+            "ganho_vs_sazonal_pct": float((1.0 - mae_c / mae_s) * 100) if mae_s else 0.0,
+            "subestimou_pct": float(np.mean(p_cli < real) * 100),
+        })
+
+    return pd.DataFrame(linhas).sort_values("mes").set_index("mes")
+
+
+def resumo_holdout_global(df):
+    """Resumo agregado no holdout (2024+) para exibição dinâmica no app."""
+    comb, _, _, _ = _preparar_holdout_comparativo(df)
+    real = comb["valor"].to_numpy()
+    mae_clima = float(np.mean(np.abs(real - comb["pred_clima"].to_numpy())))
+    mae_base = float(np.mean(np.abs(real - comb["pred_base"].to_numpy())))
+    mae_ref_sazonal = float(np.mean(np.abs(real - comb["pred_ref_sazonal"].to_numpy())))
+    mae_lag12 = float(np.mean(np.abs(real - comb["lag_12"].to_numpy())))
+    mape_clima = float(np.mean(np.abs(real - comb["pred_clima"].to_numpy()) / real) * 100)
+    por_uf = avaliacao_holdout_por_uf(df)
+    return {
+        "mae_clima": mae_clima,
+        "mae_base": mae_base,
+        "mae_ref_sazonal": mae_ref_sazonal,
+        "mae_lag12": mae_lag12,
+        "mape_clima": mape_clima,
+        "ufs_melhor_sazonal": int((por_uf["ganho_vs_sazonal_pct"] > 0).sum()),
     }

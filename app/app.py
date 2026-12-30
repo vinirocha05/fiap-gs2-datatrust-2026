@@ -84,7 +84,8 @@ st.markdown("""
     width: 100%;
 }
 .sobe { color: #fb7185; } .desce { color: #2dd4bf; }
-.secao { color: #e2e8f0; font-size: 1.15rem; font-weight: 600; margin: 1.6rem 0 .6rem; }
+.secao { color: #e2e8f0; font-size: 1.15rem; font-weight: 600; margin: 1.8rem 0 .75rem; }
+.subsecao { color: #cbd5e1; font-size: 0.98rem; font-weight: 600; margin: 0.9rem 0 0.35rem; line-height: 1.3; }
 .nota {
     background: rgba(56,189,248,0.07); border-left: 3px solid #38bdf8; border-radius: 8px;
     padding: .7rem 1rem; color: #cbd5e1; font-size: .92rem; margin: .4rem 0 1rem;
@@ -170,8 +171,14 @@ def treinar_modelo(df):
     return mod_clima, err_clima, mod_base, err_base
 
 
+@st.cache_data
+def avaliacao_holdout(df):
+    return pv.avaliacao_holdout_por_uf(df), pv.resumo_holdout_global(df)
+
+
 df, ufs = carregar()
 modelo_clima, erros_clima, modelo_base, erros_base = treinar_modelo(df)
+df_uf_eval, resumo_global = avaliacao_holdout(df)
 
 st.markdown("""
 <div class="hero">
@@ -228,7 +235,7 @@ def aba_previsao(estado, codigo_uf, meses, ano_inicial):
     colunas[4].markdown(cartao(
         "Pico histórico", formatar(ind["pico_valor"]), formatar_mes(ind["pico_data"])), unsafe_allow_html=True)
 
-    st.markdown('<div class="secao">Histórico e comparação de modelos preditivos (Com Clima INMET vs. Baseline Inercial)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="secao">Histórico e comparação de modelos preditivos (Com Clima INMET vs. Baseline Inercial vs. Referência Sazonal)</div>', unsafe_allow_html=True)
 
     historico = resultado.historico[resultado.historico.index.year >= ano_inicial]
     previsao = resultado.previsao
@@ -253,6 +260,14 @@ def aba_previsao(estado, codigo_uf, meses, ano_inicial):
             line=dict(color="#e2e8f0", width=2.2, dash="dot"), marker=dict(size=6, symbol="circle-open"),
             hovertemplate="%{x|%b/%Y}: %{y:,.0f}<extra>sem clima (inercial)</extra>"))
 
+    if resultado.previsao_sazonal is not None:
+        fig.add_trace(go.Scatter(
+            x=[ultimo_ponto] + list(resultado.previsao_sazonal.index),
+            y=[historico.iloc[-1]] + list(resultado.previsao_sazonal["previsto"]),
+            name="Referência Sazonal Explícita", mode="lines",
+            line=dict(color="#2dd4bf", width=2.0, dash="dash"),
+            hovertemplate="%{x|%b/%Y}: %{y:,.0f}<extra>referência sazonal</extra>"))
+
     nome_prev = "Previsão Refinada (com clima INMET)" if resultado.tem_clima else "Previsão"
     fig.add_trace(go.Scatter(
         x=[ultimo_ponto] + list(previsao.index), y=[historico.iloc[-1]] + list(previsao["previsto"]),
@@ -261,9 +276,9 @@ def aba_previsao(estado, codigo_uf, meses, ano_inicial):
         hovertemplate="%{x|%b/%Y}: %{y:,.0f}<extra>com clima INMET</extra>"))
 
     fig.update_layout(
-        template="plotly_dark", height=470, margin=dict(l=10, r=10, t=10, b=10),
+        template="plotly_dark", height=490, margin=dict(l=10, r=10, t=58, b=15),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        hovermode="x unified", legend=dict(orientation="h", y=1.08, x=0),
+        hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0),
         xaxis=dict(rangeslider=dict(visible=True, thickness=0.06), showgrid=False),
         yaxis=dict(title="internações por mês", gridcolor="rgba(148,163,184,0.12)", tickformat=",.0f"))
     largura_total(st.plotly_chart, fig)
@@ -275,12 +290,18 @@ def aba_previsao(estado, codigo_uf, meses, ano_inicial):
         max_queda = diferencas.min()
         mes_queda = formatar_mes(diferencas.idxmin())
         amplitude_mod = max_alta - max_queda
+        mae_c_txt = formatar(resumo_global["mae_clima"])
+        mae_b_txt = formatar(resumo_global["mae_base"])
+        mae_s_txt = formatar(resumo_global["mae_ref_sazonal"])
+        mae_12_txt = formatar(resumo_global["mae_lag12"])
         st.markdown(
-            f'<div class="nota"><b>🌡️ Diferenciação Metodológica (Com Clima INMET vs. Baseline Inercial):</b><br>'
+            f'<div class="nota"><b>🌡️ Diferenciação Metodológica (Com Clima INMET vs. Baseline Inercial vs. Referência Sazonal):</b><br>'
             f'• <b>Baseline Inercial (linha pontilhada clara):</b> utiliza apenas defasagens recentes (<code>lag_1..3</code> e médias móveis), '
-            f'projetando uma tendência amortecida sem enxergar ondas de frio ou calor.<br>'
+            f'sem enxergar sazonalidade explícita ou clima (MAE holdout: <b>{mae_b_txt} internações/mês</b>).<br>'
+            f'• <b>Referência Sazonal Explícita (linha tracejada verde-água):</b> multiplica a média móvel de 12 meses pelo fator sazonal histórico da UF '
+            f'(MAE holdout: <b>{mae_s_txt}</b>, frente a <b>{mae_12_txt}</b> do <code>lag_12</code> puro).<br>'
             f'• <b>Modelo com Clima INMET (linha laranja sólida):</b> incorpora anomalias de temperatura mínima, amplitude térmica, umidade e choque térmico '
-            f'ponderados pelo porte hospitalar da UF (reduzindo o erro MAE no holdout nacional de <b>1.762 para 1.452 internações/mês</b>).<br>'
+            f'ponderados pelo porte hospitalar da UF (MAE holdout: <b>{mae_c_txt} internações/mês</b>).<br>'
             f'• <b>Efeito prático no horizonte selecionado:</b> modulação sazonal de <b>{formatar(amplitude_mod)} internações</b> entre o vale de verão '
             f'(<b>{formatar(max_queda)}</b> em {mes_queda}) e o pico de frio/inverno (<b>+{formatar(max_alta)}</b> em {mes_alta}).</div>',
             unsafe_allow_html=True
@@ -292,6 +313,8 @@ def aba_previsao(estado, codigo_uf, meses, ano_inicial):
     if resultado.previsao_base is not None:
         tabela["Baseline (sem Clima)"] = resultado.previsao_base["previsto"]
         tabela["Ajuste do Clima"] = tabela["Previsto (com Clima)"] - tabela["Baseline (sem Clima)"]
+    if resultado.previsao_sazonal is not None:
+        tabela["Referência Sazonal"] = resultado.previsao_sazonal["previsto"]
     tabela["Mínimo provável"] = previsao["minimo"]
     tabela["Máximo provável"] = previsao["maximo"]
     tabela.index = [formatar_mes(d) for d in tabela.index]
@@ -306,6 +329,93 @@ def aba_previsao(estado, codigo_uf, meses, ano_inicial):
         "então previsões mais distantes são menos confiáveis. Os dados são de internações hospitalares (SIH) "
         "e servem como aproximação da pressão sobre o sistema, não da lotação de UPA/UBS."
     )
+
+    st.markdown('<div class="secao">Calendário de Demanda e Diagnóstico de Erro por UF (Holdout 2024+)</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="subsecao">Calendário mensal de demanda vs. erro no holdout ({rotulo_territorio})</div>', unsafe_allow_html=True)
+    cal_df = pv.avaliacao_calendario_mensal(df, codigo_uf=codigo_uf)
+    meses_nomes = [m.capitalize() for m in MESES_PT]
+    fig_cal = go.Figure()
+    cores_cal = [COR_PREVISAO if v >= 1.5 else COR_HISTORICO for v in cal_df["indice_sazonal_pct"]]
+    fig_cal.add_trace(go.Bar(
+        x=meses_nomes, y=cal_df["indice_sazonal_pct"], name="Índice Sazonal (%)",
+        marker_color=cores_cal, opacity=0.45,
+        hovertemplate="%{x}: %{y:+.1f}% sobre a média anual<extra>Sazonalidade</extra>",
+    ))
+    fig_cal.add_trace(go.Scatter(
+        x=meses_nomes, y=cal_df["mae_clima"], name="MAE Modelo (com Clima)", yaxis="y2",
+        mode="lines+markers", line=dict(color=COR_PREVISAO, width=2.6),
+        hovertemplate="%{x}: %{y:,.0f} internações<extra>MAE Modelo</extra>",
+    ))
+    fig_cal.add_trace(go.Scatter(
+        x=meses_nomes, y=cal_df["mae_ref_sazonal"], name="MAE Ref. Sazonal Explícita", yaxis="y2",
+        mode="lines+markers", line=dict(color="#2dd4bf", width=2.2, dash="dash"),
+        hovertemplate="%{x}: %{y:,.0f} internações<extra>MAE Ref. Sazonal</extra>",
+    ))
+    fig_cal.update_layout(
+        template="plotly_dark", height=395, margin=dict(l=10, r=15, t=52, b=18),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        yaxis=dict(title="índice sazonal (%)", gridcolor="rgba(148,163,184,0.12)"),
+        yaxis2=dict(title="MAE (internações/mês)", overlaying="y", side="right", showgrid=False),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0),
+    )
+    largura_total(st.plotly_chart, fig_cal)
+
+    st.markdown('<div style="height: 0.6rem;"></div>', unsafe_allow_html=True)
+    col_e1, col_e2 = st.columns(2)
+    with col_e1:
+        st.markdown('<div class="subsecao">Top 6 UFs por Erro Percentual (MAPE) e Oscilação</div>', unsafe_allow_html=True)
+        top_mape = df_uf_eval.sort_values("mape_clima", ascending=False).head(6).iloc[::-1]
+        cores_m = [COR_PREVISAO if u == estado else "#fb7185" for u in top_mape["estado"]]
+        fig_m = go.Figure(go.Bar(
+            x=top_mape["mape_clima"], y=top_mape["estado"], orientation="h", marker_color=cores_m,
+            text=[f"{v:.1f}% (volat. {vol:.1f}%)" for v, vol in zip(top_mape["mape_clima"], top_mape["volatilidade_pct"])],
+            textposition="outside", cliponaxis=False,
+            hovertemplate="%{y}: MAPE %{x:.1f}%<extra></extra>",
+        ))
+        estilizar(fig_m, 370, margem_topo=48)
+        fig_m.update_layout(
+            xaxis=dict(
+                title="MAPE no holdout (%)",
+                range=[0, float(top_mape["mape_clima"].max()) * 1.45],
+                showgrid=True, gridcolor="rgba(148,163,184,0.12)",
+            )
+        )
+        largura_total(st.plotly_chart, fig_m)
+
+    with col_e2:
+        st.markdown('<div class="subsecao">Top 6 UFs por Erro Absoluto (MAE)</div>', unsafe_allow_html=True)
+        top_mae = df_uf_eval.sort_values("mae_clima", ascending=False).head(6).iloc[::-1]
+        fig_a = go.Figure()
+        fig_a.add_trace(go.Bar(
+            x=top_mae["mae_clima"], y=top_mae["estado"], orientation="h", name="MAE Modelo",
+            marker_color=COR_HISTORICO,
+            hovertemplate="%{y}: %{x:,.0f} internações<extra>Modelo</extra>",
+        ))
+        fig_a.add_trace(go.Bar(
+            x=top_mae["mae_ref_sazonal"], y=top_mae["estado"], orientation="h", name="MAE Ref. Sazonal",
+            marker_color="rgba(45,212,191,0.55)",
+            hovertemplate="%{y}: %{x:,.0f} internações<extra>Ref. Sazonal</extra>",
+        ))
+        estilizar(fig_a, 370, margem_topo=48)
+        fig_a.update_layout(
+            barmode="group",
+            xaxis=dict(title="MAE (internações/mês)", showgrid=True, gridcolor="rgba(148,163,184,0.12)"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0),
+        )
+        largura_total(st.plotly_chart, fig_a)
+
+    with st.expander("Ver tabela completa de desempenho das 27 UFs no holdout"):
+        tbl_ufs = df_uf_eval[[
+            "estado", "media_mensal", "volatilidade_pct", "amplitude_sazonal_pp",
+            "mae_clima", "rmse_clima", "mape_clima", "mae_ref_sazonal",
+            "ganho_vs_sazonal_pct", "subestimou_pct",
+        ]].copy()
+        tbl_ufs.columns = [
+            "UF", "Média Mensal", "Volatilidade (%)", "Amplitude Saz. (pp)",
+            "MAE Modelo", "RMSE Modelo", "MAPE (%)", "MAE Ref. Sazonal",
+            "Ganho vs. Sazonal (%)", "Subestimou (%)",
+        ]
+        largura_total(st.dataframe, tbl_ufs.set_index("UF").round(1))
 
 
 @st.cache_data
@@ -322,9 +432,9 @@ def virgula(valor, casas=1):
     return f"{valor:.{casas}f}".replace(".", ",")
 
 
-def estilizar(fig, altura=380):
+def estilizar(fig, altura=380, margem_topo=48):
     fig.update_layout(
-        template="plotly_dark", height=altura, margin=dict(l=10, r=10, t=30, b=10),
+        template="plotly_dark", height=altura, margin=dict(l=10, r=10, t=margem_topo, b=18),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         yaxis=dict(gridcolor="rgba(148,163,184,0.12)"), xaxis=dict(showgrid=False))
     return fig
@@ -472,7 +582,7 @@ def aba_clima(estado, codigo_uf, ano_inicial=2008):
     nota("Adequação do Modelo Preditivo (Ridge com Interações de Escala)",
          f"Em {estado}, cada queda de 1 °C na temperatura mínima eleva proporcionalmente a demanda hospitalar. "
          "Por isso, o modelo preditivo multiplica a anomalia climática do INMET pela escala de atendimento da UF (<code>media_12m</code>), "
-         "sendo a abordagem estatística mais robusta para séries mensais com forte componente autorregressiva.", acao=True)
+         "sendo a abordagem estatística mais adequada para séries mensais com forte componente autorregressiva.", acao=True)
 
 
 def aba_municipios(estado, codigo_uf, ano_inicial=2008):
@@ -577,7 +687,7 @@ def aba_panorama(estado, codigo_uf, ano_inicial=2008):
                              name=estado, marker_color=COR_PREVISAO,
                              hovertemplate="%{x}: %{y:+.1f}%<extra>" + estado + "</extra>"))
         fig.update_layout(barmode="group", yaxis_title="% sobre a média do ano",
-                          legend=dict(orientation="h", y=1.12, x=0))
+                          legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0))
         largura_total(st.plotly_chart, estilizar(fig, 350))
     else:
         st.markdown('<div class="secao">Sazonalidade: calendário da demanda hospitalar no Brasil</div>', unsafe_allow_html=True)
